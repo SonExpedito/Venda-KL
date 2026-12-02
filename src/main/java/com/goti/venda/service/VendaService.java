@@ -1,62 +1,42 @@
 package com.goti.venda.service;
-
-
-import com.goti.venda.config.RabbitMQConfig;
+import com.goti.venda.config.*;
 import com.goti.venda.dto.VendaDTOs.*;
 import com.goti.venda.model.Pedido;
 import com.goti.venda.model.Pedido.StatusPedido;
 import com.goti.venda.repository.PedidoRepository;
+import org.springframework.amqp.core.Message;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-
-import java.util.Optional;
-import java.util.UUID;
+import java.util.*;
 
 @Service
 public class VendaService {
-
-    private final PedidoRepository pedidoRepository;
-    private final RabbitTemplate rabbitTemplate;
-
-    public VendaService(PedidoRepository pedidoRepository, RabbitTemplate rabbitTemplate) {
-        this.pedidoRepository = pedidoRepository;
-        this.rabbitTemplate = rabbitTemplate;
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(VendaService.class);
+    private final PedidoRepository pedidos;
+    private final MensageriaJson mensageria;
+    public VendaService(PedidoRepository pedidos, MensageriaJson mensageria) { this.pedidos=pedidos; this.mensageria=mensageria; }
+    public record Resultado(String protocolo, boolean enviado) {}
+    public Resultado iniciarCompra(String usuarioId, String liveId, int quantidade) {
+        String protocolo=UUID.randomUUID().toString();
+        pedidos.saveAndFlush(new Pedido(protocolo,liveId,usuarioId,quantidade));
+        return new Resultado(protocolo,publicar(protocolo,liveId,quantidade));
     }
-
-    @Transactional
-    public String iniciarCompra(RequisicaoCompraDTO dto) {
-        String protocolo = UUID.randomUUID().toString();
-
-        // 1. Salva o pedido inicial no banco de vendas com status PROCESSANDO
-        Pedido pedido = new Pedido(protocolo, dto.liveId(), dto.usuarioId(), dto.quantidade());
-        pedidoRepository.save(pedido);
-
-        // 2. Envia para o RabbitMQ para o serviço de PRODUTO validar
-        MensagemSolicitacaoDTO msg = new MensagemSolicitacaoDTO(protocolo, dto.liveId(), dto.quantidade());
-        rabbitTemplate.convertAndSend(RabbitMQConfig.VENDA_EXCHANGE, RabbitMQConfig.ROUTING_KEY_SOLICITACAO, msg);
-
-        return protocolo;
+    private boolean publicar(String protocolo,String liveId,int quantidade) {
+        try { mensageria.enviar(RabbitMQConfig.ROUTING_KEY_SOLICITACAO,new MensagemSolicitacaoDTO(protocolo,liveId,quantidade)); return true; }
+        catch (IllegalStateException e) { LOG.warn("Publicação do pedido {} não confirmada; reenvio disponível.", protocolo); return false; }
     }
-
-    // 3. Ouve a resposta vinda do microsserviço de PRODUTO
-    @RabbitListener(queues = RabbitMQConfig.FILA_RESPOSTA)
+    public Resultado reenviar(Pedido p) { return new Resultado(p.getProtocolo(),publicar(p.getProtocolo(),p.getLiveId(),p.getQuantidade())); }
+    @RabbitListener(queues=RabbitMQConfig.FILA_RESPOSTA)
     @Transactional
-    public void receberRespostaProduto(MensagemRespostaDTO resposta) {
-        pedidoRepository.findById(resposta.protocolo()).ifPresent(pedido -> {
-            if (resposta.aprovado()) {
-                pedido.setStatus(StatusPedido.COMPRA_REALIZADA);
-                pedido.setMensagem("Compra realizada com sucesso! Vagas garantidas.");
-            } else {
-                pedido.setStatus(StatusPedido.COMPRA_RECUSADA);
-                pedido.setMensagem(resposta.motivo());
-            }
-            pedidoRepository.save(pedido);
+    public void receberRespostaProduto(Message mensagem) {
+        var resposta=mensageria.ler(mensagem,MensagemRespostaDTO.class);
+        pedidos.findById(resposta.protocolo()).ifPresent(p -> {
+            if(p.getStatus()!=StatusPedido.PROCESSANDO) return;
+            p.setStatus(resposta.aprovado()?StatusPedido.COMPRA_REALIZADA:StatusPedido.COMPRA_RECUSADA);
+            p.setMensagem(resposta.motivo());
         });
     }
-
-    public Optional<Pedido> buscarPorProtocolo(String protocolo) {
-        return pedidoRepository.findById(protocolo);
-    }
+    public Optional<Pedido> buscarPorProtocolo(String protocolo,String usuarioId) {return pedidos.findById(protocolo).filter(p->usuarioId.equals(p.getUsuarioId()));}
+    public List<Pedido> listar(String usuarioId) { return pedidos.findByUsuarioIdOrderByDataCriacaoDesc(usuarioId); }
 }

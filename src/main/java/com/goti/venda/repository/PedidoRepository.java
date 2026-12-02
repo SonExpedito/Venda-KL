@@ -7,4 +7,5 @@ import com.goti.venda.model.Pedido;
 
 @Repository
 public interface PedidoRepository extends JpaRepository<Pedido, String> {
+    java.util.List<Pedido> findByUsuarioIdOrderByDataCriacaoDesc(String usuarioId);
 }
